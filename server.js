@@ -19,6 +19,9 @@ const io = socketIo(server, { cors: { origin: '*' } });
 
 const PORT = process.env.PORT || 3000;
 
+// Trust reverse proxy (Render, Heroku, etc.) so req.protocol returns 'https'
+app.set('trust proxy', 1);
+
 // Middleware
 app.use(cors({ origin: '*' }));
 app.use(express.json());
@@ -63,21 +66,67 @@ const upload = multer({ storage: multer.memoryStorage() });
 
 // S3 Signing Utility
 // S3 Signing Utility
+const extractS3Key = (value) => {
+    if (!value || typeof value !== 'string') return value;
+
+    // For any full HTTP URL (S3 or local), extract just the pathname
+    try {
+        if (value.startsWith('http')) {
+            const parsed = new URL(value);
+            return decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+        }
+    } catch (err) {
+        // Fall back to manual parsing below
+    }
+
+    const baseUrl = value.split('?')[0];
+    if (baseUrl.includes('.amazonaws.com/')) {
+        return decodeURIComponent(baseUrl.split('.amazonaws.com/')[1] || '');
+    }
+    if (baseUrl.includes('.com/')) {
+        return decodeURIComponent(baseUrl.split('.com/')[1] || '');
+    }
+
+    return decodeURIComponent(baseUrl.replace(/^\/+/, ''));
+};
+
+const getMediaProxyUrl = (req, value) => {
+    if (!value) return value;
+
+    // Extract the key from stale proxy URLs or raw values
+    let key;
+    if (typeof value === 'string' && value.includes('/api/media/proxy/')) {
+        key = decodeURIComponent(value.split('/api/media/proxy/').pop() || '');
+    } else {
+        key = extractS3Key(value);
+    }
+
+    if (!key) return value;
+
+    // Local files must go through the proxy (served from this server)
+    if (key.startsWith('uploads/')) {
+        return `${req.protocol}://${req.get('host')}/api/media/proxy/${encodeURIComponent(key)}`;
+    }
+
+    // S3 files: return a fresh signed URL directly — avoids the proxy redirect
+    // and works regardless of the server's protocol configuration
+    try {
+        return s3.getSignedUrl('getObject', {
+            Bucket: process.env.S3_BUCKET,
+            Key: key,
+            Expires: 60 * 60 * 24 * 7
+        });
+    } catch (err) {
+        console.error('Failed to sign S3 URL:', err);
+        return value;
+    }
+};
+
 const signS3Url = (url) => {
     if (!url) return url;
 
     try {
-        let key = url;
-
-        // If it's a full URL
-        if (url.startsWith('http')) {
-            // Case 1: Local fallback or non-S3 URL
-            if (!url.includes('amazonaws.com')) return url;
-
-            // Case 2: Full S3 URL (extract key)
-            const baseUrl = url.split('?')[0];
-            key = baseUrl.split('.com/')[1];
-        }
+        const key = extractS3Key(url);
 
         // Now we have the key (either extracted or it was already a key)
         if (!key) return url;
@@ -93,21 +142,26 @@ const signS3Url = (url) => {
     }
 };
 
-// S3 Sanitizer - Extracts the key from a full S3 URL or signed URL for storage
+// S3 Sanitizer - Extracts the key from a full URL for clean storage
 const sanitizeS3Url = (url) => {
     if (!url) return url;
-    // If it's not an S3 URL, return as is (e.g. local fallback)
-    if (!url.includes('amazonaws.com')) return url;
-
-    try {
-        const baseUrl = url.split('?')[0];
-        // Extracts whatever is after .com/
-        const key = baseUrl.split('.com/')[1];
-        return key || url;
-    } catch (err) {
-        console.error('Error sanitizing S3 URL:', err);
-        return url;
+    if (url.includes('amazonaws.com')) {
+        try {
+            const baseUrl = url.split('?')[0];
+            return baseUrl.split('.com/')[1] || url;
+        } catch (err) {
+            console.error('Error sanitizing S3 URL:', err);
+            return url;
+        }
     }
+    // For local backend URLs, store just the path (e.g. "uploads/filename.jpg")
+    if (url.startsWith('http')) {
+        try {
+            const parsed = new URL(url);
+            return parsed.pathname.replace(/^\/+/, '');
+        } catch (err) {}
+    }
+    return url;
 };
 
 // In-memory OTP storage
@@ -250,7 +304,7 @@ const authenticateToken = (req, res, next) => {
     jwt.verify(token, process.env.JWT_SECRET, (err, user) => {
         if (err) {
             console.log(`❌ Auth failed: Invalid token for ${req.method} ${req.url} - ${err.message}`);
-            return res.status(403).json({ error: 'Invalid token' });
+            return res.status(401).json({ error: 'Invalid token' });
         }
         req.user = user;
         next();
@@ -292,7 +346,7 @@ app.post('/api/auth/send-otp', async (req, res) => {
             console.log(`📱 TEST MODE - OTP for ${phone}: ${otp}`);
         }
 
-        res.json({ success: true, message: 'OTP sent successfully', testOTP: otp });
+        res.json({ success: true, message: 'OTP sent successfully' });
     } catch (error) {
         console.error('Send OTP error:', error);
         res.status(500).json({ error: 'Failed to send OTP' });
@@ -338,7 +392,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
         );
 
         const userObj = user.toObject();
-        userObj.profilePicture = signS3Url(userObj.profilePicture);
+        userObj.profilePicture = getMediaProxyUrl(req, userObj.profilePicture);
 
         res.json({ success: true, token, user: userObj });
     } catch (error) {
@@ -364,7 +418,7 @@ app.post('/api/auth/login', async (req, res) => {
         );
 
         const userObj = user.toObject();
-        userObj.profilePicture = signS3Url(userObj.profilePicture);
+        userObj.profilePicture = getMediaProxyUrl(req, userObj.profilePicture);
 
         res.json({ success: true, token, user: userObj });
     } catch (error) {
@@ -412,7 +466,7 @@ app.post('/api/auth/register', async (req, res) => {
         );
 
         const userObj = user.toObject();
-        userObj.profilePicture = signS3Url(userObj.profilePicture);
+        userObj.profilePicture = getMediaProxyUrl(req, userObj.profilePicture);
 
         res.json({ success: true, token, user: userObj });
     } catch (error) {
@@ -466,7 +520,7 @@ const getNearbyUsersHandler = async (req, res) => {
                 }
 
                 // Sign profile picture
-                userObj.profilePicture = signS3Url(userObj.profilePicture);
+                userObj.profilePicture = getMediaProxyUrl(req, userObj.profilePicture);
 
                 return userObj;
             } catch (err) {
@@ -506,7 +560,7 @@ app.get('/api/users/search', authenticateToken, async (req, res) => {
 
         const processedUsers = users.map(user => {
             const userObj = user.toObject();
-            userObj.profilePicture = signS3Url(userObj.profilePicture);
+            userObj.profilePicture = getMediaProxyUrl(req, userObj.profilePicture);
             return userObj;
         });
 
@@ -526,7 +580,7 @@ app.get('/api/users/:id', authenticateToken, async (req, res) => {
         if (!user) return res.status(404).json({ error: 'User not found' });
 
         const userObj = user.toObject();
-        userObj.profilePicture = signS3Url(userObj.profilePicture);
+        userObj.profilePicture = getMediaProxyUrl(req, userObj.profilePicture);
 
         res.json(userObj);
     } catch (error) {
@@ -544,7 +598,7 @@ app.put('/api/users/:id', authenticateToken, async (req, res) => {
         if (!user) return res.status(404).json({ error: 'User not found' });
 
         const userObj = user.toObject();
-        userObj.profilePicture = signS3Url(userObj.profilePicture);
+        userObj.profilePicture = getMediaProxyUrl(req, userObj.profilePicture);
 
         res.json(userObj);
     } catch (error) {
@@ -583,7 +637,7 @@ app.post('/api/posts', authenticateToken, async (req, res) => {
         const post = await Post.create({ ...req.body, userId: req.user.userId });
 
         const postObj = post.toObject();
-        postObj.mediaUrl = signS3Url(postObj.mediaUrl);
+        postObj.mediaUrl = getMediaProxyUrl(req, postObj.mediaUrl);
 
         res.json(postObj);
     } catch (error) {
@@ -611,9 +665,9 @@ app.get('/api/posts/feed', authenticateToken, async (req, res) => {
 
         const processedPosts = posts.map(post => {
             const postObj = post.toObject();
-            postObj.mediaUrl = signS3Url(postObj.mediaUrl);
+            postObj.mediaUrl = getMediaProxyUrl(req, postObj.mediaUrl);
             if (postObj.userId) {
-                postObj.userId.profilePicture = signS3Url(postObj.userId.profilePicture);
+                postObj.userId.profilePicture = getMediaProxyUrl(req, postObj.userId.profilePicture);
             }
             return postObj;
         });
@@ -643,9 +697,9 @@ app.get('/api/reels/feed', authenticateToken, async (req, res) => {
 
         const processedReels = reels.map(reel => {
             const reelObj = reel.toObject();
-            reelObj.mediaUrl = signS3Url(reelObj.mediaUrl);
+            reelObj.mediaUrl = getMediaProxyUrl(req, reelObj.mediaUrl);
             if (reelObj.userId) {
-                reelObj.userId.profilePicture = signS3Url(reelObj.userId.profilePicture);
+                reelObj.userId.profilePicture = getMediaProxyUrl(req, reelObj.userId.profilePicture);
             }
             return reelObj;
         });
@@ -669,9 +723,9 @@ app.get('/api/posts/user/:id', authenticateToken, async (req, res) => {
 
         const processedPosts = posts.map(post => {
             const postObj = post.toObject();
-            postObj.mediaUrl = signS3Url(postObj.mediaUrl);
+            postObj.mediaUrl = getMediaProxyUrl(req, postObj.mediaUrl);
             if (postObj.userId) {
-                postObj.userId.profilePicture = signS3Url(postObj.userId.profilePicture);
+                postObj.userId.profilePicture = getMediaProxyUrl(req, postObj.userId.profilePicture);
             }
             return postObj;
         });
@@ -693,7 +747,7 @@ app.post('/api/posts/:id/like', authenticateToken, async (req, res) => {
         if (!post) return res.status(404).json({ error: 'Post not found' });
 
         const postObj = post.toObject();
-        postObj.mediaUrl = signS3Url(postObj.mediaUrl);
+        postObj.mediaUrl = getMediaProxyUrl(req, postObj.mediaUrl);
 
         res.json(postObj);
     } catch (error) {
@@ -712,7 +766,7 @@ app.post('/api/posts/:id/comment', authenticateToken, async (req, res) => {
         if (!post) return res.status(404).json({ error: 'Post not found' });
 
         const postObj = post.toObject();
-        postObj.mediaUrl = signS3Url(postObj.mediaUrl);
+        postObj.mediaUrl = getMediaProxyUrl(req, postObj.mediaUrl);
 
         res.json(postObj);
     } catch (error) {
@@ -743,6 +797,37 @@ app.delete('/api/posts/:id', authenticateToken, async (req, res) => {
 });
 
 // ==================== MEDIA ROUTES ====================
+
+// Public proxy for S3 media so the app can load images/videos without direct S3 access
+app.get('/api/media/proxy/:key(*)', (req, res) => {
+    try {
+        const key = decodeURIComponent(req.params.key || '');
+
+        if (!key) {
+            return res.status(400).json({ error: 'Missing media key' });
+        }
+
+        // Serve local files directly without hitting S3
+        if (key.startsWith('uploads/')) {
+            const localPath = path.join(__dirname, key);
+            if (fs.existsSync(localPath)) {
+                return res.sendFile(localPath);
+            }
+            return res.status(404).json({ error: 'Local file not found' });
+        }
+
+        const signedUrl = s3.getSignedUrl('getObject', {
+            Bucket: process.env.S3_BUCKET,
+            Key: key,
+            Expires: 60 * 60 * 24 * 7
+        });
+
+        res.redirect(signedUrl);
+    } catch (error) {
+        console.error('Media proxy error:', error);
+        res.status(500).json({ error: 'Failed to resolve media URL' });
+    }
+});
 
 // Upload to S3
 app.post('/api/media/upload', authenticateToken, (req, res, next) => {
@@ -1027,7 +1112,7 @@ app.get('/api/chats', authenticateToken, async (req, res) => {
             if (chatObj.participants) {
                 chatObj.participants = chatObj.participants.map(p => ({
                     ...p,
-                    profilePicture: signS3Url(p.profilePicture)
+                    profilePicture: getMediaProxyUrl(req, p.profilePicture)
                 }));
             }
             return chatObj;
@@ -1067,7 +1152,7 @@ app.get('/api/chats/:chatId', authenticateToken, async (req, res) => {
         if (chatObj.participants) {
             chatObj.participants = chatObj.participants.map(p => ({
                 ...p,
-                profilePicture: signS3Url(p.profilePicture)
+                profilePicture: getMediaProxyUrl(req, p.profilePicture)
             }));
         }
 
@@ -1103,7 +1188,7 @@ app.post('/api/chats', authenticateToken, async (req, res) => {
                 if (chatObj.participants) {
                     chatObj.participants = chatObj.participants.map(p => ({
                         ...p,
-                        profilePicture: signS3Url(p.profilePicture)
+                        profilePicture: getMediaProxyUrl(req, p.profilePicture)
                     }));
                 }
                 return res.json(chatObj);

@@ -85,7 +85,7 @@ app.post('/api/auth/send-otp', async (req, res) => {
         } else {
             console.log(`📱 TEST MODE - OTP for ${phone}: ${otp}`);
         }
-        res.json({ success: true, message: 'OTP sent successfully', testOTP: otp }); // Include OTP in response for testing
+        res.json({ success: true, message: 'OTP sent successfully' });
     } catch (error) {
         console.error('Send OTP error:', error);
         res.status(500).json({ error: 'Failed to send OTP', details: error.message });
