@@ -11,7 +11,30 @@ const AWS = require('aws-sdk');
 const multer = require('multer');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 require('dotenv').config();
+
+// FFmpeg for video transcoding (converts to H.264 Baseline for broad device compatibility)
+let ffmpegFluent = null;
+try {
+    ffmpegFluent = require('fluent-ffmpeg');
+    const ffmpegStatic = require('ffmpeg-static');
+    if (ffmpegStatic) ffmpegFluent.setFfmpegPath(ffmpegStatic);
+    console.log('✅ FFmpeg ready for video transcoding');
+} catch (e) {
+    console.warn('⚠️  FFmpeg not available – videos will not be transcoded:', e.message);
+}
+
+const transcodeToBaseline = (inputPath, outputPath) => new Promise((resolve, reject) => {
+    ffmpegFluent(inputPath)
+        .videoCodec('libx264')
+        .addOptions(['-profile:v baseline', '-level 3.0', '-pix_fmt yuv420p', '-preset ultrafast', '-crf 23'])
+        .audioCodec('aac')
+        .outputOptions(['-movflags +faststart'])
+        .on('end', resolve)
+        .on('error', reject)
+        .save(outputPath);
+});
 
 const app = express();
 const server = http.createServer(app);
@@ -842,14 +865,36 @@ app.post('/api/media/upload', authenticateToken, (req, res, next) => {
         }
 
         console.log(`🚀 Uploading file: ${file.originalname} (${file.mimetype}, ${file.size} bytes)`);
-        const fileName = `${Date.now()}-${file.originalname}`;
+
+        let uploadBuffer = file.buffer;
+        let uploadMime = file.mimetype;
+        const isVideo = file.mimetype.startsWith('video/');
+
+        if (isVideo && ffmpegFluent) {
+            const tmpIn = path.join(os.tmpdir(), `infliq_in_${Date.now()}.mp4`);
+            const tmpOut = path.join(os.tmpdir(), `infliq_out_${Date.now()}.mp4`);
+            try {
+                fs.writeFileSync(tmpIn, file.buffer);
+                console.log(`🎬 Transcoding video to H.264 Baseline…`);
+                await transcodeToBaseline(tmpIn, tmpOut);
+                uploadBuffer = fs.readFileSync(tmpOut);
+                uploadMime = 'video/mp4';
+                console.log(`✅ Transcoding done (${uploadBuffer.length} bytes)`);
+            } catch (transcodeErr) {
+                console.warn('⚠️  Transcoding failed, uploading original:', transcodeErr.message);
+            } finally {
+                for (const f of [tmpIn, tmpOut]) try { fs.unlinkSync(f); } catch (_) {}
+            }
+        }
+
+        const ext = isVideo ? 'mp4' : path.extname(file.originalname).slice(1) || 'bin';
+        const fileName = `${Date.now()}-${path.basename(file.originalname, path.extname(file.originalname))}.${ext}`;
 
         const params = {
             Bucket: process.env.S3_BUCKET,
             Key: fileName,
-            Body: file.buffer,
-            ContentType: file.mimetype
-            // ACL: 'public-read' // Removed as it often fails on buckets with "Block Public Access" enabled
+            Body: uploadBuffer,
+            ContentType: uploadMime
         };
 
         try {
