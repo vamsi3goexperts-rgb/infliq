@@ -229,6 +229,17 @@ const postSchema = new mongoose.Schema({
 });
 const Post = mongoose.model('Post', postSchema);
 
+// Story Schema
+const storySchema = new mongoose.Schema({
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    mediaUrl: { type: String, required: true },
+    mediaType: { type: String, enum: ['image', 'video'], default: 'image' },
+    viewers: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+    createdAt: { type: Date, default: Date.now },
+    expiresAt: { type: Date, default: () => new Date(Date.now() + 24 * 60 * 60 * 1000) }
+});
+const Story = mongoose.model('Story', storySchema);
+
 // Chat Schema
 const chatSchema = new mongoose.Schema({
     type: { type: String, enum: ['chat', 'community', 'debate'], default: 'chat' },
@@ -702,6 +713,72 @@ app.get('/api/posts/feed', authenticateToken, async (req, res) => {
         });
     } catch (error) {
         res.status(500).json({ error: 'Failed to fetch feed' });
+    }
+});
+
+// ==================== STORY ROUTES ====================
+
+// Create story
+app.post('/api/stories', authenticateToken, async (req, res) => {
+    try {
+        const { mediaUrl, mediaType } = req.body;
+        if (!mediaUrl) return res.status(400).json({ error: 'mediaUrl required' });
+        const story = new Story({ userId: req.user.userId, mediaUrl, mediaType: mediaType || 'image' });
+        await story.save();
+        res.json({ story });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to create story' });
+    }
+});
+
+// Get stories feed (self + following, not expired, grouped by user)
+app.get('/api/stories/feed', authenticateToken, async (req, res) => {
+    try {
+        const currentUser = await User.findById(req.user.userId).select('following');
+        const ids = [...(currentUser?.following || []), req.user.userId];
+
+        const stories = await Story.find({ userId: { $in: ids }, expiresAt: { $gt: new Date() } })
+            .populate('userId', 'name profilePicture')
+            .sort({ createdAt: -1 });
+
+        const grouped = {};
+        for (const s of stories) {
+            const obj = s.toObject();
+            obj.mediaUrl = getMediaProxyUrl(req, obj.mediaUrl);
+            if (obj.userId?.profilePicture) obj.userId.profilePicture = getMediaProxyUrl(req, obj.userId.profilePicture);
+            const uid = obj.userId._id.toString();
+            if (!grouped[uid]) grouped[uid] = { user: obj.userId, stories: [], hasUnviewed: false };
+            grouped[uid].stories.push(obj);
+            if (!obj.viewers.map(v => v.toString()).includes(req.user.userId)) grouped[uid].hasUnviewed = true;
+        }
+
+        // Put self first
+        const groups = Object.values(grouped);
+        groups.sort((a, b) => (b.user._id.toString() === req.user.userId ? 1 : 0) - (a.user._id.toString() === req.user.userId ? 1 : 0));
+
+        res.json({ storyGroups: groups });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to fetch stories' });
+    }
+});
+
+// Mark story as viewed
+app.post('/api/stories/:id/view', authenticateToken, async (req, res) => {
+    try {
+        await Story.findByIdAndUpdate(req.params.id, { $addToSet: { viewers: req.user.userId } });
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed' });
+    }
+});
+
+// Delete own story
+app.delete('/api/stories/:id', authenticateToken, async (req, res) => {
+    try {
+        await Story.findOneAndDelete({ _id: req.params.id, userId: req.user.userId });
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed' });
     }
 });
 
