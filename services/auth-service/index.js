@@ -15,6 +15,18 @@ app.use(express.json());
 
 // In-memory OTP storage (for testing - replace with Redis in production)
 const otpStore = new Map();
+const TEST_PHONE_NUMBER = '9441457677';
+const TEST_OTP = '123456';
+
+const normalizePhone = (phone) => {
+    if (!phone) return phone;
+    return phone.trim().replace(/\s/g, '');
+};
+
+const isTestPhoneNumber = (phone) => {
+    const normalized = normalizePhone(phone);
+    return normalized === TEST_PHONE_NUMBER || normalized === `+91${TEST_PHONE_NUMBER}`;
+};
 
 // Twilio client (optional for testing)
 let twilioClient = null;
@@ -55,13 +67,14 @@ function generateOTP() {
 // Send OTP
 app.post('/api/auth/send-otp', async (req, res) => {
     try {
-        const { phone } = req.body;
+        let { phone } = req.body;
 
         if (!phone) {
             return res.status(400).json({ error: 'Phone number required' });
         }
 
-        const otp = generateOTP();
+        phone = normalizePhone(phone);
+        const otp = isTestPhoneNumber(phone) ? TEST_OTP : generateOTP();
 
         // Store OTP in memory (5 minutes expiry)
         otpStore.set(phone, { otp, expires: Date.now() + 300000 });
@@ -95,16 +108,20 @@ app.post('/api/auth/send-otp', async (req, res) => {
 // Verify OTP & Register/Login
 app.post('/api/auth/verify-otp', async (req, res) => {
     try {
-        const { phone, otp, name, age } = req.body;
+        let { phone, otp, name, age } = req.body;
 
         if (!phone || !otp) {
             return res.status(400).json({ error: 'Phone and OTP required' });
         }
 
+        phone = normalizePhone(phone);
+        otp = otp.trim();
+
         // Verify OTP from memory
         const stored = otpStore.get(phone);
+        const isStaticTestMatch = isTestPhoneNumber(phone) && otp === TEST_OTP;
 
-        if (!stored || stored.otp !== otp) {
+        if ((!stored || stored.otp !== otp) && !isStaticTestMatch) {
             return res.status(400).json({ error: 'Invalid or expired OTP' });
         }
 
