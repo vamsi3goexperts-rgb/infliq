@@ -15,6 +15,9 @@ const path = require('path');
 const os = require('os');
 require('dotenv').config();
 
+// Ensure JWT_SECRET has a fallback for stability
+const JWT_SECRET = process.env.JWT_SECRET || 'infliq_secret_key_2024';
+
 // FFmpeg for video transcoding (converts to H.264 Baseline for broad device compatibility)
 let ffmpegFluent = null;
 try {
@@ -396,7 +399,7 @@ const authenticateToken = (req, res, next) => {
         return res.status(401).json({ error: 'Access denied' });
     }
 
-    jwt.verify(token, process.env.JWT_SECRET, (err, user) => {
+    jwt.verify(token, JWT_SECRET, (err, user) => {
         if (err) {
             console.log(`❌ Auth failed: Invalid token for ${req.method} ${req.url} - ${err.message}`);
             return res.status(401).json({ error: 'Invalid token' });
@@ -505,7 +508,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 
         const token = jwt.sign(
             { userId: user._id, phone: user.phone },
-            process.env.JWT_SECRET,
+            JWT_SECRET,
             { expiresIn: '7d' }
         );
 
@@ -531,7 +534,7 @@ app.post('/api/auth/login', async (req, res) => {
 
         const token = jwt.sign(
             { userId: user._id, email: user.email },
-            process.env.JWT_SECRET,
+            JWT_SECRET,
             { expiresIn: '7d' }
         );
 
@@ -579,7 +582,7 @@ app.post('/api/auth/register', async (req, res) => {
         // Generate token
         const token = jwt.sign(
             { userId: user._id, email: user.email },
-            process.env.JWT_SECRET,
+            JWT_SECRET,
             { expiresIn: '7d' }
         );
 
