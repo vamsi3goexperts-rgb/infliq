@@ -995,8 +995,16 @@ app.get('/api/posts/user/:id', authenticateToken, async (req, res) => {
 // Like post
 app.post('/api/posts/:id/like', authenticateToken, async (req, res) => {
     try {
+        const { id } = req.params;
+
+        // Validate MongoDB ID to prevent 500 errors
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            console.log(`⚠️  Invalid post ID attempted: ${id}`);
+            return res.status(400).json({ error: 'Invalid post ID' });
+        }
+
         const post = await Post.findByIdAndUpdate(
-            req.params.id,
+            id,
             { $addToSet: { likes: req.user.userId } },
             { new: true }
         );
@@ -1014,6 +1022,11 @@ app.post('/api/posts/:id/like', authenticateToken, async (req, res) => {
 // Add comment
 app.post('/api/posts/:id/comment', authenticateToken, async (req, res) => {
     try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ error: 'Invalid post ID' });
+        }
+
         const commentText = `${req.body.text || ''}`.trim();
         if (containsObjectionableContent(commentText)) {
             return res.status(400).json({
@@ -1023,7 +1036,7 @@ app.post('/api/posts/:id/comment', authenticateToken, async (req, res) => {
         }
 
         const post = await Post.findByIdAndUpdate(
-            req.params.id,
+            id,
             { $push: { comments: { userId: req.user.userId, text: commentText } } },
             { new: true }
         );
@@ -1041,7 +1054,12 @@ app.post('/api/posts/:id/comment', authenticateToken, async (req, res) => {
 // Delete post
 app.delete('/api/posts/:id', authenticateToken, async (req, res) => {
     try {
-        const post = await Post.findOne({ _id: req.params.id });
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ error: 'Invalid post ID' });
+        }
+
+        const post = await Post.findOne({ _id: id });
 
         if (!post) {
             return res.status(404).json({ error: 'Post not found' });
